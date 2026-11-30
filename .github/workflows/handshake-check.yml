@@ -1,0 +1,70 @@
+# A check of the tests of the review of PR 15027 on the fork only. It is not part of the PR.
+name: handshake check
+
+on:
+  push:
+    branches: ["ci/handshake-check*"]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 10
+      - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+        with:
+          node-version: 24
+      - name: Install
+        run: for i in 1 2 3; do yarn && break; sleep 5; done
+      - name: Build
+        run: yarn build
+      - name: eslint on the test file, and the changes of Prettier
+        if: always()
+        working-directory: packages/api-graphql
+        run: |
+          set -o pipefail
+          file=__tests__/AWSAppSyncRealTimeProvider.test.ts
+          npx eslint $file 2>&1 | tee "$RUNNER_TEMP/lint.txt"
+          npx prettier --version | tee -a "$RUNNER_TEMP/lint.txt"
+          npx prettier --write $file > /dev/null
+          git diff --exit-code -U0 -- $file | tee -a "$RUNNER_TEMP/lint.txt"
+      - name: The api-graphql suite
+        if: always()
+        working-directory: packages/api-graphql
+        run: |
+          set -o pipefail
+          git checkout -- .
+          npx jest -w 1 2>&1 | tee "$RUNNER_TEMP/suite.txt"
+      - name: Each new test fails when its guarded line is removed
+        if: always()
+        run: |
+          set -o pipefail
+          check() {
+            git checkout -- packages/api-graphql/src
+            node .github/handshake/mutant.mjs "$1"
+            if (cd packages/api-graphql && npx jest -w 1 --testTimeout=10000 --forceExit __tests__/AWSAppSyncRealTimeProvider.test.ts -t "$2") > "$RUNNER_TEMP/mutant-$1.txt" 2>&1; then
+              echo "::error::mutant $1 passes the test: the test does not guard the line"
+              tail -40 "$RUNNER_TEMP/mutant-$1.txt"
+              return 1
+            fi
+            grep -E "Tests:|✕" "$RUNNER_TEMP/mutant-$1.txt" || true
+            echo "mutant $1 fails the test, as expected"
+          }
+          status=0
+          check close-clear-timeout "the ack timer of a socket that closed before its ack" || status=1
+          check close-try-catch "the close of a socket whose ack timed out throws" || status=1
+          git checkout -- packages/api-graphql/src
+          exit $status
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: handshake-check
+          path: ${{ runner.temp }}/*.txt
